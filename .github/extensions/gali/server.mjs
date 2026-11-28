@@ -212,8 +212,10 @@ async function handleRequest(req, res, { profile, instanceId, token, port, strea
     }
 
     if (route === "/api/auth/login") {
-        startLogin().then((result) => {
-            if (result.status !== "succeeded") return;
+        // `gali auth login` may replace credentials and still fail afterwards
+        // (quota project, Calendar access check), so invalidate after every
+        // attempt rather than only on success.
+        startLogin().then(() => {
             calendarCache = null;
             resetAfterAccountChange().catch(() => {});
         });
