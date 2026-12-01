@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -79,11 +80,18 @@ func printAuthStatus(cmd *cobra.Command) error {
 		}
 		return err
 	}
-	out := cmd.OutOrStdout()
-	fmt.Fprintf(out, "Logged in as %s\n", status.Account)
+	return writeAuthStatus(cmd.OutOrStdout(), status)
+}
+
+func writeAuthStatus(out io.Writer, status *gcalendar.AuthStatus) error {
+	if _, err := fmt.Fprintf(out, "Logged in as %s\n", status.Account); err != nil {
+		return err
+	}
 	if status.Mode == gcalendar.AuthModeADC {
 		if project, err := gauth.QuotaProject(); err == nil && project != "" {
-			fmt.Fprintf(out, "Quota project: %s\n", project)
+			if _, err := fmt.Fprintf(out, "Quota project: %s\n", project); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
