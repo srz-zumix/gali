@@ -124,6 +124,10 @@ export function createCalendarCache({
     const memory = new Map();
     const epochs = new Map();
     const pending = new Map();
+    // Bumped by reset(): work started before a reset must neither publish its
+    // results into the caches nor be joined by requests made after it.
+    let generation = 0;
+    const writes = new Set();
 
     const fresh = (record, ttlMs) => record && Number.isFinite(record.at) && now() - record.at < ttlMs;
     const remember = (key, record) => {
@@ -139,7 +143,9 @@ export function createCalendarCache({
         const hit = memory.get(key);
         if (fresh(hit, ttlMs)) return hit;
         const epoch = epochs.get(key) || 0;
+        const startedIn = generation;
         const disk = await read(key);
+        if (generation !== startedIn) return null;
         const latest = memory.get(key);
         if (fresh(latest, ttlMs)) return latest;
         if ((epochs.get(key) || 0) !== epoch || !fresh(disk, ttlMs)) return null;
@@ -179,6 +185,7 @@ export function createCalendarCache({
     } = {}) {
         if (force && cacheOnly) throw new TypeError("force and cacheOnly cannot be combined");
         const key = signature(calendarId, since, until, options, await resolveBinary());
+        const startedIn = generation;
         const present = (record, cached) => ({
             ...record.value,
             fetchedAt: new Date(record.at).toISOString(),
@@ -186,16 +193,19 @@ export function createCalendarCache({
         });
         if (!force) {
             let active = pending.get(key);
+            if (active && active.generation !== generation) active = null;
             if (active?.force) return cacheOnly ? null : active.promise;
             const hit = await cachedRecord(key, ttlMs);
             active = pending.get(key);
+            if (active && active.generation !== generation) active = null;
             if (active?.force) return cacheOnly ? null : active.promise;
             if (hit) return present(hit, true);
             if (cacheOnly) return null;
             if (active) return active.promise;
         }
 
-        const previous = pending.get(key)?.promise;
+        const queued = pending.get(key);
+        const previous = queued && queued.generation === startedIn ? queued.promise : undefined;
         const operation = (previous ? previous.catch(() => {}) : Promise.resolve()).then(async () => {
             if (!force) {
                 const hit = await cachedRecord(key, ttlMs);
@@ -208,11 +218,20 @@ export function createCalendarCache({
                 refMyCals: Boolean(options.refMyCals),
                 building: options.building || "",
             });
+            // Fetched with credentials that may no longer be current: hand
+            // it to the caller that asked, but never cache it.
+            if (generation !== startedIn) return present(record, false);
             remember(key, record);
-            await write(key, record);
+            const writing = write(key, record);
+            writes.add(writing);
+            try {
+                await writing;
+            } finally {
+                writes.delete(writing);
+            }
             return present(record, false);
         });
-        const entry = { promise: operation, force };
+        const entry = { promise: operation, force, generation: startedIn };
         pending.set(key, entry);
         try {
             return await operation;
@@ -221,12 +240,39 @@ export function createCalendarCache({
         }
     }
 
-    return { fetchWeek, clearMemoryCache: () => memory.clear() };
+    /**
+     * Forget everything and fence off in-flight work. Resolves once disk
+     * writes started before the reset have settled, so the caller can then
+     * delete the on-disk entries without a late write resurrecting one.
+     */
+    async function reset() {
+        generation += 1;
+        memory.clear();
+        pending.clear();
+        for (const key of epochs.keys()) epochs.set(key, epochs.get(key) + 1);
+        await Promise.allSettled([...writes]);
+    }
+
+    return { fetchWeek, reset, clearMemoryCache: () => memory.clear() };
 }
 
 const cache = createCalendarCache();
 export const fetchWeek = (...args) => cache.fetchWeek(...args);
 export const clearMemoryCache = () => cache.clearMemoryCache();
+
+/**
+ * Drop every cached event, in memory and on disk. Cache keys carry no account
+ * identity, so this must run whenever the signed-in Google account may change.
+ */
+export async function clearAllCaches() {
+    await cache.reset();
+    try {
+        const entries = await readdir(CACHE_DIR);
+        await Promise.all(entries.map((name) => unlink(path.join(CACHE_DIR, name)).catch(() => {})));
+    } catch {
+        // No cache directory yet.
+    }
+}
 
 export async function pruneCache() {
     try {
